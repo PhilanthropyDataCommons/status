@@ -1,0 +1,90 @@
+# .github/workflows/deploy-kener.yml
+#
+# Manual deploy of Kener to test or prod: Actions tab -> "Deploy Kener" -> Run workflow.
+#
+# Per GitHub Environment (test, prod):
+#   secrets:   VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS,
+#              KENER_SECRET_KEY, KENER_API_KEY, ZULIP_BOT_KEY (optional; leave unset on prod while alerts are off)
+#   variables: KENER_ORIGIN  (e.g. https://pdc-status-prod.opentechstrategies.com)
+#
+# Repo files used:
+#   environments/<env>/versions.env   containing KENER_VERSION=4.1.11 (or whatever is pinned)
+#   environments/<env>/monitors.json
+#   load-monitors.sh
+
+name: Deploy Kener
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Where to deploy
+        type: choice
+        options: [test, prod]
+        required: true
+
+concurrency:
+  group: deploy-kener-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      ORIGIN: ${{ vars.KENER_ORIGIN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read pinned Kener version
+        run: |
+          KENER_VERSION=$(grep -E '^KENER_VERSION=' "environments/$ENV_NAME/versions.env" | cut -d= -f2-)
+          [ -n "$KENER_VERSION" ] || { echo "KENER_VERSION not set"; exit 1; }
+          echo "KENER_VERSION=$KENER_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up SSH (pinned host key, no trust-on-first-use)
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
+
+      - name: Deploy (settings piped to the root wrapper on stdin)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          KENER_SECRET_KEY: ${{ secrets.KENER_SECRET_KEY }}
+          ZULIP_BOT_KEY: ${{ secrets.ZULIP_BOT_KEY }}
+        run: |
+          {
+            echo "KENER_VERSION=$KENER_VERSION"
+            echo "KENER_SECRET_KEY=$KENER_SECRET_KEY"
+            echo "ORIGIN=$ORIGIN"
+            if [ -n "${ZULIP_BOT_KEY:-}" ]; then echo "ZULIP_BOT_KEY=$ZULIP_BOT_KEY"; fi
+          } | ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
+                "$VPS_USER@$VPS_HOST" 'sudo /usr/local/sbin/kener-deploy'
+
+      - name: Wait for healthcheck
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS "$ORIGIN/healthcheck" > /dev/null; then echo "healthy"; exit 0; fi
+            sleep 5
+          done
+          echo "Kener did not become healthy at $ORIGIN"; exit 1
+
+      - name: Load monitors and home page
+        env:
+          KENER_URL: ${{ vars.KENER_ORIGIN }}
+          KENER_API_KEY: ${{ secrets.KENER_API_KEY }}
+        run: bash load-monitors.sh "environments/$ENV_NAME/monitors.json"
+
+      - name: Remove SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_deploy
