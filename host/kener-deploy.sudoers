@@ -1,3 +1,0 @@
-# /etc/sudoers.d/kener-deploy   (root:root, mode 440; check with: visudo -cf /etc/sudoers.d/kener-deploy)
-# The trailing "" means the command may only be run with no arguments.
-deploy ALL=(root) NOPASSWD: /usr/local/sbin/kener-deploy ""
