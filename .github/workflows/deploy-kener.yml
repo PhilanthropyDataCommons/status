@@ -5,7 +5,8 @@
 # deploy user, who is in the docker group), then runs docker compose up.
 #
 # Per GitHub Environment (test, prod):
-#   secrets:   HOST, USER, SSH_KEY, KNOWN_HOSTS,
+#   vars:      HOST, USER
+#   secrets:   SSH_KEY, KNOWN_HOSTS,
 #              KENER_SECRET_KEY, KENER_API_KEY, ZULIP_BOT_KEY (optional; leave unset on prod while alerts are off)
 #   variables: KENER_ORIGIN  (e.g. https://pdc-status-prod.opentechstrategies.com)
 #
@@ -66,8 +67,8 @@ jobs:
 
       - name: Ship compose file and settings, then (re)start Kener
         env:
-          HOST: ${{ secrets.HOST }}
-          USER: ${{ secrets.USER }}
+          HOST: ${{ vars.HOST }}
+          USER: ${{ vars.USER }}
           KENER_SECRET_KEY: ${{ secrets.KENER_SECRET_KEY }}
           ZULIP_BOT_KEY: ${{ secrets.ZULIP_BOT_KEY }}
         run: |
