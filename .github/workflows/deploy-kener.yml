@@ -1,14 +1,17 @@
 # .github/workflows/deploy-kener.yml
 #
 # Manual deploy of Kener to test or prod: Actions tab -> "Deploy Kener" -> Run workflow.
+# Ships environments/<env>/docker-compose.yml and a generated .env to /opt/kener (owned by the
+# deploy user, who is in the docker group), then runs docker compose up.
 #
 # Per GitHub Environment (test, prod):
-#   secrets:   VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS,
+#   secrets:   HOST, USER, SSH_KEY, KNOWN_HOSTS,
 #              KENER_SECRET_KEY, KENER_API_KEY, ZULIP_BOT_KEY (optional; leave unset on prod while alerts are off)
 #   variables: KENER_ORIGIN  (e.g. https://pdc-status-prod.opentechstrategies.com)
 #
 # Repo files used:
-#   environments/<env>/versions.env   containing KENER_VERSION=4.1.11 (or whatever is pinned)
+#   environments/<env>/versions.env   containing KENER_VERSION=v4.1.11 (the image tag)
+#   environments/<env>/docker-compose.yml
 #   environments/<env>/monitors.json
 #   load-monitors.sh
 
@@ -48,28 +51,41 @@ jobs:
 
       - name: Set up SSH (pinned host key, no trust-on-first-use)
         env:
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
         run: |
           install -d -m 700 ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
-          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
 
-      - name: Deploy (settings piped to the root wrapper on stdin)
+      - name: Validate compose file
+        run: |
+          KENER_SECRET_KEY=placeholder docker compose \
+            -f "environments/$ENV_NAME/docker-compose.yml" config --quiet
+
+      - name: Ship compose file and settings, then (re)start Kener
         env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
+          HOST: ${{ secrets.HOST }}
+          USER: ${{ secrets.USER }}
           KENER_SECRET_KEY: ${{ secrets.KENER_SECRET_KEY }}
           ZULIP_BOT_KEY: ${{ secrets.ZULIP_BOT_KEY }}
         run: |
+          ssh_() { ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes "$USER@$HOST" "$@"; }
+
+          # Each file is written to a temp name and renamed, so a dropped connection never leaves half a file.
+          ssh_ 'umask 027; cat > /opt/kener/docker-compose.yml.new && mv /opt/kener/docker-compose.yml.new /opt/kener/docker-compose.yml' \
+            < "environments/$ENV_NAME/docker-compose.yml"
+
           {
             echo "KENER_VERSION=$KENER_VERSION"
             echo "KENER_SECRET_KEY=$KENER_SECRET_KEY"
             echo "ORIGIN=$ORIGIN"
             if [ -n "${ZULIP_BOT_KEY:-}" ]; then echo "ZULIP_BOT_KEY=$ZULIP_BOT_KEY"; fi
-          } | ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
-                "$VPS_USER@$VPS_HOST" 'sudo /usr/local/sbin/kener-deploy'
+          } | ssh_ 'umask 077; cat > /opt/kener/.env.new && mv /opt/kener/.env.new /opt/kener/.env'
+
+          # --remove-orphans: a service deleted from the compose file is removed from the box too.
+          ssh_ 'cd /opt/kener && docker compose pull --quiet && docker compose up -d --remove-orphans && docker compose ps'
 
       - name: Wait for healthcheck
         run: |
